@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//home/mihawk/index-tts/.venv/**)",
+      "Read(//home/mihawk/index-tts/**)"
+    ]
+  }
+}

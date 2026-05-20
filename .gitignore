@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+/tmp/
+*.wav
+checkpoints/hf_cache/
