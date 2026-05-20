@@ -1,86 +1,74 @@
-# Discord TTS Bot
+# KAIKAI TTS Bot
 
-A Discord bot that can join voice channels and read text channel messages using Text-to-Speech.
+A Discord bot powered by IndexTTS voice cloning. Joins voice channels, speaks text, streams Bilibili audio, and auto-greets members on join/leave.
 
 ## Features
-- Join voice channels with `!join` command
-- Leave voice channels with `!leave` command
-- Read specific text messages with `!speak` command
-- Auto-read messages from a target channel in voice
 
-## Setup Instructions
+### Slash Commands
 
-### 1. Create Discord Bot
+| Command | Description |
+|---------|-------------|
+| `/join` | Join your voice channel |
+| `/leave` | Leave the current voice channel |
+| `/speak <text>` | Text-to-speech with auto-splitting, random emotion and voice |
+| `/ba <text>` | Sing with the 112233 voice |
+| `/bi <url>` | Stream audio from a Bilibili video (via yt-dlp) |
+| `/stop` | Stop playback and clear the queue |
+| `/queue` | Show queue status |
+| `/clear` | Clear queue and delete all cached audio files |
+| `/list` | Show number of cached WAV files in `/tmp` |
+| `/log` | Show last 10 member join/leave records |
 
-1. Go to [Discord Developer Portal](https://discord.com/developers/applications)
-2. Click "New Application" → Name it (e.g., "TTS Bot")
-3. Go to "Bot" section → Click "Add Bot" → Confirm
-4. **Copy the Bot Token** (you'll need it!)
-5. Under "Privileged Gateway Intents", enable:
-   - Message Content Intent
-   - Server Members Intent (optional)
-6. Save changes
+### Auto Behaviors
 
-### 2. Invite Bot to Server
+- A member joins any voice channel → bot auto-joins and speaks a random greeting
+- A member leaves → bot speaks a random goodbye
+- Idle timeout after 10 min of no activity → auto-disconnect
+- WebSocket heartbeat keepalive to prevent Discord timeouts
 
-1. In Developer Portal → OAuth2 → URL Generator
-2. Select scopes: `bot`
-3. Select permissions:
-   - Connect (voice)
-   - Speak (voice)
-   - Send Messages
-   - Read Message History
-4. Copy the generated URL and invite the bot
+### Voice Cloning
 
-### 3. Install Dependencies
+Uses IndexTTS with two reference voices:
+- `boluo.wav`
+- `112233.wav`
+
+Each generation randomly picks an emotion: happy / angry / sad.
+
+## Requirements
+
+- Python 3.10+
+- CUDA GPU (required by IndexTTS)
+- ffmpeg
+- yt-dlp (for `/bi`)
+- [IndexTTS](https://github.com/IndexTeam/IndexTTS) (default path: `/home/mihawk/index-tts`)
+
+## Setup
 
 ```bash
 cd /home/mihawk/discord-tts-bot
 pip install -r requirements.txt
-
-# Optional: Install espeak for Linux TTS
-sudo apt-get install espeak
 ```
 
-### 4. Configure Environment Variables
+Copy `.env.example` to `.env` and fill in:
 
-Create a `.env` file or set environment variables:
+```env
+DISCORD_BOT_TOKEN=your-bot-token-here
+INDEX_TTS_PATH=/home/mihawk/index-tts
+```
+
+## Run
 
 ```bash
-export DISCORD_BOT_TOKEN="your-bot-token-here"
-export TARGET_CHANNEL_ID="123456789012345678"
+python bot_index_tts.py
 ```
 
-### 5. Run the Bot
+On startup, slash commands are synced to the test guild (configurable in `on_ready`) and globally.
 
-```bash
-python bot.py
-```
+## Files
 
-## Commands
-
-| Command | Description |
-|---------|-------------|
-| `!join` | Join the voice channel you're in |
-| `!leave` | Leave the current voice channel |
-| `!speak <message>` | Read a specific message in voice |
-
-## Using ElevenLabs TTS (Optional)
-
-For better voice quality, use ElevenLabs:
-
-1. Get API key from https://elevenlabs.io
-2. Get your Voice ID from the Voice Library
-3. Set environment variables:
-
-```bash
-export TTS_API="elevenlabs"
-export ELEVENLABS_API_KEY="your-api-key"
-export ELEVENLABS_VOICE_ID="your-voice-id"
-```
-
-## Customization
-
-- Set which channel to auto-read: `TARGET_CHANNEL_ID`
-- Adjust speech speed: modify `-s120` in the espeak command
-- Change voice: modify `-ven+f3` for different voice
+| File | Purpose |
+|------|---------|
+| `bot_index_tts.py` | Main bot — IndexTTS + slash commands |
+| `bot.py` | Simple fallback — edge-tts + prefix commands |
+| `requirements.txt` | Python dependencies |
+| `.env.example` | Environment variable template |
