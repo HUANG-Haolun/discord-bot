@@ -5,6 +5,7 @@ Discord TTS Bot - Pure Slash Commands Version
 
 import os
 import asyncio
+import subprocess
 import threading
 import time
 import hashlib
@@ -57,6 +58,7 @@ voice_lock = asyncio.Lock()
 voice_log = []
 
 audio_queue = []
+current_item = None  # {"type": "tts"/"bi", "label": "...", ...}
 is_playing = False
 play_queue_task = None
 last_activity = None  # Track last activity time for auto-disconnect
@@ -180,42 +182,147 @@ async def stop_voice_keepalive():
         voice_keepalive_task.cancel()
         voice_keepalive_task = None
 
-async def play_queue(interaction: discord.Interaction = None):
-    global is_playing, voice_client
-    
+async def play_queue():
+    global is_playing, voice_client, current_item, last_activity
+
     if not voice_client or not voice_client.is_connected():
         is_playing = False
         return
-    
+
     is_playing = True
-    
+
     while audio_queue and voice_client and voice_client.is_connected():
-        audio_file = audio_queue.pop(0)
-        
-        wait_count = 0
-        while not os.path.exists(audio_file) and wait_count < 30:
-            await asyncio.sleep(0.1)
-            wait_count += 1
-        
-        if not os.path.exists(audio_file):
-            continue
-        
-        try:
-            source = discord.PCMVolumeTransformer(
-                discord.FFmpegPCMAudio(audio_file),
-                volume=0.5
-            )
-            voice_client.play(source)
-            
-            while voice_client.is_playing():
+        item = audio_queue.pop(0)
+        current_item = item
+
+        if item["type"] == "tts":
+            audio_file = item["file"]
+            wait_count = 0
+            while not os.path.exists(audio_file) and wait_count < 30:
                 await asyncio.sleep(0.1)
-                
-        except Exception as e:
-            print(f'❌ Play error: {e}')
-    
+                wait_count += 1
+
+            if not os.path.exists(audio_file):
+                continue
+
+            try:
+                source = discord.PCMVolumeTransformer(
+                    discord.FFmpegPCMAudio(audio_file),
+                    volume=0.5
+                )
+                voice_client.play(source)
+                while voice_client.is_playing():
+                    await asyncio.sleep(0.1)
+            except Exception as e:
+                print(f'❌ Play error: {e}')
+
+        elif item["type"] == "bi":
+            import subprocess
+            import shlex
+            try:
+                cmd = f'yt-dlp -f bestaudio -o - {shlex.quote(item["url"])}'
+                process = subprocess.Popen(
+                    cmd, shell=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE
+                )
+                ffmpeg_options = {
+                    'options': '-vn -f s16le -ar 48000 -ac 2 -bufsize 512k'
+                }
+                source = discord.PCMVolumeTransformer(
+                    discord.FFmpegPCMAudio(process.stdout, pipe=True, **ffmpeg_options),
+                    volume=0.5
+                )
+                voice_client.play(source)
+
+                while voice_client.is_playing():
+                    await asyncio.sleep(0.1)
+
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except Exception:
+                    pass
+            except Exception as e:
+                print(f'❌ B站播放错误: {e}')
+
+    current_item = None
     is_playing = False
-    global last_activity
-    last_activity = time.time()  # Reset after playback stops
+    last_activity = time.time()
+
+# ========== QUEUE UI ==========
+
+def build_queue_text():
+    global current_item
+    msg = ""
+
+    if current_item:
+        t = current_item["type"]
+        icon = "🎤" if t == "tts" else "📺" if t == "bi" else "🔴" if t == "live" else "▶️"
+        msg += f"{icon} **正在播放:** {current_item['label']}\n"
+
+    if len(audio_queue) == 0:
+        msg += "\n📭 队列为空" if not current_item else "\n📭 队列为空"
+    else:
+        msg += f"\n📋 **队列 ({len(audio_queue)} 项):**\n"
+        for i, item in enumerate(audio_queue[:10], 1):
+            icon = "🎤" if item["type"] == "tts" else "📺"
+            label = item["label"][:60]
+            msg += f"{i}. {icon} {label}\n"
+        if len(audio_queue) > 10:
+            msg += f"... 还有 {len(audio_queue) - 10} 项"
+
+    if not current_item and len(audio_queue) == 0:
+        msg = "📭 队列为空"
+
+    return msg
+
+
+class QueueView(discord.ui.View):
+    def __init__(self, author_id):
+        super().__init__(timeout=600)
+        self.author_id = author_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("只有调用 `/queue` 的人可以操作", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="⏭️ 跳过", style=discord.ButtonStyle.danger)
+    async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        global current_item
+        vc = get_voice_client()
+        if vc and vc.is_playing():
+            skipped = current_item["label"] if current_item else "未知"
+            vc.stop()
+            await interaction.response.edit_message(content=build_queue_text(), view=self)
+            await interaction.followup.send(f"⏭️ 已跳过: {skipped}", ephemeral=True)
+        else:
+            await interaction.response.send_message("❌ 没有正在播放的内容", ephemeral=True)
+
+    @discord.ui.button(label="🔄 刷新", style=discord.ButtonStyle.secondary)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content=build_queue_text(), view=self)
+        await interaction.response.defer()
+
+
+async def fetch_stream_title(url):
+    loop = asyncio.get_event_loop()
+
+    def _fetch():
+        try:
+            result = subprocess.run(
+                ["yt-dlp", "--print", "title", url],
+                capture_output=True, text=True, timeout=15
+            )
+            title = result.stdout.strip()
+            return title if title else None
+        except Exception:
+            return None
+
+    return await loop.run_in_executor(None, _fetch)
+
 
 # ========== SLASH COMMANDS ==========
 
@@ -315,29 +422,30 @@ async def slash_speak(interaction: discord.Interaction, text: str):
     await interaction.response.defer()
     
     # 確保在正確頻道
-    if not voice_client or not voice_client.is_connected():
-        try:
-            voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
-            last_activity = time.time()
-            await start_voice_keepalive()
-        except asyncio.TimeoutError:
-            await interaction.followup.send('❌ 連接超時，請稍後再試')
-            return
-        except Exception as e:
-            await interaction.followup.send(f'❌ 連接失敗：{e}')
-            return
-    elif voice_client.channel != interaction.user.voice.channel:
-        await cleanup_voice()
-        try:
-            voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
-            last_activity = time.time()
-            await start_voice_keepalive()
-        except asyncio.TimeoutError:
-            await interaction.followup.send('❌ 連接超時，請稍後再試')
-            return
-        except Exception as e:
-            await interaction.followup.send(f'❌ 連接失敗：{e}')
-            return
+    async with voice_lock:
+        if not voice_client or not voice_client.is_connected():
+            try:
+                voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
+                last_activity = time.time()
+                await start_voice_keepalive()
+            except asyncio.TimeoutError:
+                await interaction.followup.send('❌ 連接超時，請稍後再試')
+                return
+            except Exception as e:
+                await interaction.followup.send(f'❌ 連接失敗：{e}')
+                return
+        elif voice_client.channel != interaction.user.voice.channel:
+            await cleanup_voice()
+            try:
+                voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
+                last_activity = time.time()
+                await start_voice_keepalive()
+            except asyncio.TimeoutError:
+                await interaction.followup.send('❌ 連接超時，請稍後再試')
+                return
+            except Exception as e:
+                await interaction.followup.send(f'❌ 連接失敗：{e}')
+                return
     
     import random
     emotions = ['高興地', '生氣地', '難過地']
@@ -375,20 +483,20 @@ async def slash_speak(interaction: discord.Interaction, text: str):
             user_voice = random.choice(voice_files)
             tasks.append((chunk, audio_file, _gen_one(chunk, audio_file, user_voice)))
         else:
-            audio_queue.append(audio_file)
+            audio_queue.append({"type": "tts", "file": audio_file, "label": chunk})
             generated_count += 1
 
     if tasks:
         results = await asyncio.gather(*[t[2] for t in tasks])
         for (chunk, audio_file, _), success in zip(tasks, results):
             if success and os.path.exists(audio_file):
-                audio_queue.append(audio_file)
+                audio_queue.append({"type": "tts", "file": audio_file, "label": chunk})
                 generated_count += 1
 
     if generated_count == 0:
         await interaction.followup.send('❌ 語音生成失敗！')
         return
-    
+
     if not is_playing:
         play_queue_task = asyncio.create_task(play_queue())
 
@@ -396,8 +504,9 @@ async def slash_speak(interaction: discord.Interaction, text: str):
 
 @bot.tree.command(name="stop", description="停止播放並清空隊列")
 async def slash_stop(interaction: discord.Interaction):
-    global audio_queue, is_playing, play_queue_task
+    global audio_queue, is_playing, play_queue_task, current_item
     audio_queue = []
+    current_item = None
     if play_queue_task:
         play_queue_task.cancel()
         play_queue_task = None
@@ -406,13 +515,20 @@ async def slash_stop(interaction: discord.Interaction):
     is_playing = False
     await interaction.response.send_message('⏹️ 已停止所有播放！', ephemeral=True)
 
-@bot.tree.command(name="queue", description="查看目前播放隊列")
+@bot.tree.command(name="queue", description="查看播放队列（可交互）")
 async def slash_queue(interaction: discord.Interaction):
-    if len(audio_queue) == 0:
-        await interaction.response.send_message('📭 隊列是空的', ephemeral=True)
+    view = QueueView(interaction.user.id)
+    await interaction.response.send_message(build_queue_text(), view=view, ephemeral=True)
+
+@bot.tree.command(name="skip", description="跳过当前播放")
+async def slash_skip(interaction: discord.Interaction):
+    global current_item
+    if voice_client and voice_client.is_connected() and voice_client.is_playing():
+        skipped = current_item["label"] if current_item else "未知"
+        voice_client.stop()
+        await interaction.response.send_message(f'⏭️ 已跳过: {skipped}', ephemeral=True)
     else:
-        status = '▶️ 播放中' if is_playing else '⏸️ 等待中'
-        await interaction.response.send_message(f'📋 隊列 ({status})：{len(audio_queue)} 項', ephemeral=True)
+        await interaction.response.send_message('❌ 没有正在播放的内容', ephemeral=True)
 
 @bot.tree.command(name="ba", description="用112233声音唱")
 @app_commands.describe(text="要唱的内容")
@@ -423,17 +539,18 @@ async def slash_ba(interaction: discord.Interaction, text: str):
         return
     
     global voice_client, last_activity
-    if not voice_client or not voice_client.is_connected():
-        try:
-            voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
-            last_activity = time.time()
-            await start_voice_keepalive()
-        except asyncio.TimeoutError:
-            await interaction.response.send_message('❌ 连接超时，请稍后再试', ephemeral=True)
-            return
-        except Exception as e:
-            await interaction.response.send_message(f'❌ 连接失败: {e}', ephemeral=True)
-            return
+    async with voice_lock:
+        if not voice_client or not voice_client.is_connected():
+            try:
+                voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
+                last_activity = time.time()
+                await start_voice_keepalive()
+            except asyncio.TimeoutError:
+                await interaction.response.send_message('❌ 连接超时，请稍后再试', ephemeral=True)
+                return
+            except Exception as e:
+                await interaction.response.send_message(f'❌ 连接失败: {e}', ephemeral=True)
+                return
 
     await interaction.response.send_message('🎤 正在生成...', ephemeral=True)
 
@@ -452,74 +569,122 @@ async def slash_ba(interaction: discord.Interaction, text: str):
         return
 
     if os.path.exists(audio_file):
-        audio_queue.append(audio_file)
-        if not is_playing:
-            await play_queue(interaction)
+        await _enqueue({"type": "tts", "file": audio_file, "label": f"🎤 {text[:30]}"})
         await interaction.followup.send('✅ 已加入队列！', ephemeral=True)
 
 @bot.tree.command(name="bi", description="播放B站音频")
 @app_commands.describe(url="B站链接")
 async def slash_bi(interaction: discord.Interaction, url: str):
-    """播放B站视频音频（流式播放不下载）"""
-    import subprocess
-    import shlex
-    
+    """播放B站视频音频（加入队列播放）"""
     if not interaction.user.voice:
         await interaction.response.send_message('❌ 你不在语音频道！', ephemeral=True)
         return
-    
-    global voice_client, last_activity
-    if not voice_client or not voice_client.is_connected():
-        try:
-            voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
-            last_activity = time.time()
-            await start_voice_keepalive()
-        except asyncio.TimeoutError:
-            await interaction.response.send_message('❌ 连接超时，请稍后再试', ephemeral=True)
-            return
-        except Exception as e:
-            await interaction.response.send_message(f'❌ 连接失败: {e}', ephemeral=True)
-            return
 
-    await interaction.response.send_message('🎵 正在获取音频（流式播放）...', ephemeral=True)
-    
+    global voice_client, last_activity
+    async with voice_lock:
+        if not voice_client or not voice_client.is_connected():
+            try:
+                voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
+                last_activity = time.time()
+                await start_voice_keepalive()
+            except asyncio.TimeoutError:
+                await interaction.response.send_message('❌ 连接超时，请稍后再试', ephemeral=True)
+                return
+            except Exception as e:
+                await interaction.response.send_message(f'❌ 连接失败: {e}', ephemeral=True)
+                return
+
+    short_url = url.split("?")[0].split("/")[-1] if "/" in url else url[-20:]
+
+    # 先占位防止 interaction 超时
+    await interaction.response.defer()
+
+    title = await fetch_stream_title(url)
+    label = f"B站: {title[:50]}" if title else f"B站: {short_url}"
+
+    await _enqueue({"type": "bi", "url": url, "label": label})
+
+    position = len(audio_queue)
+    status = "▶️ 即将播放" if position == 0 and not is_playing else f"📋 队列位置 #{position + (1 if is_playing else 0)}"
+    await interaction.followup.send(f'🎵 {status}: {label}', ephemeral=True)
+
+@bot.tree.command(name="live", description="播放直播音频（立即播放）")
+@app_commands.describe(url="直播链接")
+async def slash_live(interaction: discord.Interaction, url: str):
+    """播放直播音频，立即打断当前播放，支持B站/YouTube/Twitch等"""
+    import shlex
+
+    if not interaction.user.voice:
+        await interaction.response.send_message('❌ 你不在语音频道！', ephemeral=True)
+        return
+
+    global voice_client, last_activity, current_item, is_playing, play_queue_task
+    async with voice_lock:
+        if not voice_client or not voice_client.is_connected():
+            try:
+                voice_client = await interaction.user.voice.channel.connect(timeout=30.0)
+                last_activity = time.time()
+                await start_voice_keepalive()
+            except asyncio.TimeoutError:
+                await interaction.response.send_message('❌ 连接超时，请稍后再试', ephemeral=True)
+                return
+            except Exception as e:
+                await interaction.response.send_message(f'❌ 连接失败: {e}', ephemeral=True)
+                return
+
+    await interaction.response.defer()
+
+    title = await fetch_stream_title(url)
+    short_url = url.split("?")[0].split("/")[-1] if "/" in url else url[-20:]
+    label = f"🔴 直播: {title[:40]}" if title else f"🔴 直播: {short_url}"
+
+    # 打断当前播放
+    if voice_client and voice_client.is_connected() and voice_client.is_playing():
+        voice_client.stop()
+    current_item = None
+
+    current_item = {"type": "live", "url": url, "label": label}
+    last_activity = time.time()
+    await interaction.followup.send(f'{label}', ephemeral=True)
+
     try:
-        # 流式处理：yt-dlp 输出到 stdout，FFmpeg 转换后直接播放
-        # 使用 process 模式让 FFmpeg 从进程读取
-        ffmpeg_options = {
-            'options': '-vn -f s16le -ar 48000 -ac 2 -bufsize 512k'
-        }
-        
-        # 构建命令：yt-dlp 提取音频输出到 stdout
         cmd = f'yt-dlp -f bestaudio -o - {shlex.quote(url)}'
-        
-        # 使用 subprocess.Popen 创建进程
         process = subprocess.Popen(
-            cmd,
-            shell=True,
+            cmd, shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE
         )
-        
-        # 使用 FFmpegPCMAudio 从进程 stdout 播放（pipe=True 表示从管道读取）
+        ffmpeg_options = {
+            'options': '-vn -f s16le -ar 48000 -ac 2 -bufsize 512k'
+        }
         source = discord.PCMVolumeTransformer(
             discord.FFmpegPCMAudio(process.stdout, pipe=True, **ffmpeg_options),
             volume=0.5
         )
-        
-        voice_client.play(source)
-        
-        while voice_client.is_playing():
-            await asyncio.sleep(0.1)
-        
-        # 清理进程
+
+        await asyncio.sleep(0.2)
+
+        if voice_client and voice_client.is_connected():
+            voice_client.play(source)
+            while voice_client.is_playing():
+                await asyncio.sleep(0.5)
+
         process.terminate()
-        process.wait(timeout=5)
-        
-        await interaction.followup.send('✅ 播放完成！', ephemeral=True)
-        
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            pass
+
     except Exception as e:
-        await interaction.followup.send(f'❌ 错误: {e}', ephemeral=True)
+        print(f'❌ 直播播放错误: {e}')
+
+    current_item = None
+
+    # 恢复队列播放
+    if audio_queue and voice_client and voice_client.is_connected():
+        is_playing = False
+        play_queue_task = asyncio.create_task(play_queue())
+
 
 @bot.tree.command(name="log", description="查看进出记录")
 async def slash_log(interaction: discord.Interaction):
@@ -538,8 +703,11 @@ async def slash_log(interaction: discord.Interaction):
 @bot.tree.command(name="clear", description="清空队列")
 async def slash_clear(interaction: discord.Interaction):
     """清空播放队列"""
-    global audio_queue
+    global audio_queue, current_item
     audio_queue = []
+    current_item = None
+    if voice_client and voice_client.is_connected() and voice_client.is_playing():
+        voice_client.stop()
     for f in glob.glob('/tmp/tts_*.wav'):
         try:
             os.remove(f)
@@ -588,12 +756,11 @@ def _gen_tts_sync(spk_audio_prompt, text, output_path, emo_text):
         print(f'⚠️ TTS gen failed: {e}')
         return False
 
-async def _enqueue_audio(audio_file):
+async def _enqueue(item):
     global audio_queue, is_playing, play_queue_task
-    if os.path.exists(audio_file):
-        audio_queue.append(audio_file)
-        if not is_playing:
-            play_queue_task = asyncio.create_task(play_queue())
+    audio_queue.append(item)
+    if not is_playing:
+        play_queue_task = asyncio.create_task(play_queue())
 
 @bot.event
 async def on_voice_state_update(member, before, after):
@@ -612,23 +779,24 @@ async def on_voice_state_update(member, before, after):
     if before.channel is None and after.channel is not None:
         target_channel = after.channel
 
-        # 如果没连或者在不同频道，先切换过去
-        if not voice_client or not voice_client.is_connected():
-            try:
-                voice_client = await target_channel.connect(timeout=30.0)
-                last_activity = time.time()
-                await start_voice_keepalive()
-            except Exception as e:
-                print(f'⚠️ Auto-join failed: {e}')
-                return
-        elif voice_client.channel and voice_client.channel.id != target_channel.id:
-            try:
-                await voice_client.disconnect()
-                voice_client = await target_channel.connect(timeout=30.0)
-                last_activity = time.time()
-            except Exception as e:
-                print(f'⚠️ Channel switch failed: {e}')
-                return
+        async with voice_lock:
+            # 如果没连或者在不同频道，先切换过去
+            if not voice_client or not voice_client.is_connected():
+                try:
+                    voice_client = await target_channel.connect(timeout=30.0)
+                    last_activity = time.time()
+                    await start_voice_keepalive()
+                except Exception as e:
+                    print(f'⚠️ Auto-join failed: {e}')
+                    return
+            elif voice_client.channel and voice_client.channel.id != target_channel.id:
+                try:
+                    await voice_client.disconnect()
+                    voice_client = await target_channel.connect(timeout=30.0)
+                    last_activity = time.time()
+                except Exception as e:
+                    print(f'⚠️ Channel switch failed: {e}')
+                    return
 
         text = f'{random.choice(prefixes)}{name}来了'
         emotion = random.choice(emotions)
@@ -638,7 +806,7 @@ async def on_voice_state_update(member, before, after):
         loop = asyncio.get_event_loop()
         success = await loop.run_in_executor(None, _gen_tts_sync, user_voice, text, audio_file, emotion)
         if success:
-            await _enqueue_audio(audio_file)
+            await _enqueue({"type": "tts", "file": audio_file, "label": text})
 
     # 有人离开
     if (voice_client and voice_client.is_connected()
@@ -651,7 +819,7 @@ async def on_voice_state_update(member, before, after):
         loop = asyncio.get_event_loop()
         success = await loop.run_in_executor(None, _gen_tts_sync, user_voice, text, audio_file, emotion)
         if success:
-            await _enqueue_audio(audio_file)
+            await _enqueue({"type": "tts", "file": audio_file, "label": text})
 
 if __name__ == '__main__':
     if not TOKEN:

@@ -2,7 +2,20 @@
   "permissions": {
     "allow": [
       "Read(//home/mihawk/index-tts/.venv/**)",
-      "Read(//home/mihawk/index-tts/**)"
+      "Read(//home/mihawk/index-tts/**)",
+      "Bash(pkill -f bot_index_tts.py)",
+      "Bash(python bot_index_tts.py)",
+      "Bash(kill 3552669)",
+      "Bash(kill 3562254)",
+      "Bash(pkill -f \"python bot_index_tts\")",
+      "Bash(echo \"started PID: $!\")",
+      "Bash(kill 3577008)",
+      "Bash(echo \"PID: $!\")",
+      "Bash(kill 3585364)",
+      "Bash(ps -p 3595647 -o pid,etime,cmd --no-headers)",
+      "Bash(kill 3600382)",
+      "Bash(nohup python -u bot_index_tts.py)",
+      "Bash(kill 3607295)"
     ]
   }
 }
